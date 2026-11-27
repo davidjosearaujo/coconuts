@@ -10,7 +10,8 @@ Cocos2d-x and Cocos Creator games ship their JavaScript game logic inside the AP
 files (Lua games as `.luac`), usually XXTEA with the key compiled into the native engine library. **coconuts** recovers that
 key, either by reading it out of the library statically, by catching it at runtime with Frida, or
 both at once. It then writes the decrypted scripts to a folder you can read, diff and grep. For
-AES-protected builds it decrypts every asset, not just the scripts.
+AES-protected builds it decrypts every asset, not just the scripts, and so it does for builds that
+sign and encrypt their configs and images along with their scripts.
 
 - **Two key-recovery tracks racing in parallel.** Static analysis of the engine library with radare2,
   and dynamic capture with Frida. The first verified key wins and the other track is stopped.
@@ -90,14 +91,15 @@ flowchart LR
 Both tracks start together.
 
 - **The static track** runs in a background thread. It pulls the APKs from the device (or reads the
-  ones you pass with `--apk`), collects every `assets/**/*.jsc`, and searches for a key.
+  ones you pass with `--apk`), collects the encrypted scripts (see
+  [Finding the scripts](#finding-the-scripts)), and searches for a key.
 - **The dynamic track** resolves where to hook in the library, spawns the game under Frida and waits
   for the engine to use its key.
 
 Whichever track produces a key first stops the other: radare2 processes are killed, the Frida session
 is detached and the game is closed. If the static track wins early, Frida never launches the game.
 
-A key captured by Frida is checked against the `.jsc` files once the race ends. If it doesn't decrypt
+A key captured by Frida is checked against the encrypted scripts once the race ends. If it doesn't decrypt
 them (the hook caught some other call), coconuts discards it and runs the static search to completion.
 
 If the APK holds nothing to decrypt, whether by name or by signature, the live dumps are the only
@@ -112,6 +114,10 @@ same. When fewer than two encrypted scripts turn up by name, coconuts works out 
 the assets themselves. It skips every asset whose first bytes match a known format (images, audio,
 archives, text), takes the prefix most of the remaining assets share, and collects every asset that
 starts with it.
+
+Whatever starts with the signature was encrypted by the engine, so it's decrypted with the same key
+and keeps its name: a game that signs its configs and images along with its scripts gets its `.json`
+and `.png` files back too. Unsigned assets (often the audio and fonts) are left alone.
 
 ### Static track
 
@@ -283,10 +289,11 @@ and decrypting the APK with it reproduced the 4265 scripts the running game load
 byte**. The Frida hooks are also checked against engine libraries built from real Lua 5.1, Lua 5.3
 and LuaJIT sources (`tests/fixtures/android/`).
 
-Three fallbacks are implemented and tested but have never had to fire on a real game, because both
-shipped libraries exported what the ordinary path wanted: the vtable route to a stripped key setter,
-the radare2 anchor for a hidden Lua loader, and the asset scan that works out a signature when
-nothing else teaches it.
+Two fallbacks are implemented and tested but have never had to fire on a real game, because both
+shipped libraries exported what the ordinary path wanted: the vtable route to a stripped key setter
+and the radare2 anchor for a hidden Lua loader. A third, the asset scan that works out a signature
+when nothing else teaches it, first fired on a Cocos Creator 3.8 game whose scripts carry no `.jsc`
+name (see [Finding the scripts](#finding-the-scripts)).
 
 ## Supported encryption schemes
 
@@ -382,7 +389,7 @@ The game must be installed, but you don't need to start it. coconuts spawns it i
 
 ## Linux and x86 PCs
 
-coconuts runs on an x86_64 PC just as it does on a Mac. Nothing it runs  is ARM-specific.
+coconuts runs on an x86_64 PC just as it does on a Mac. Nothing it runs is ARM-specific.
 
 What changes is **which Android device you can use**. The Frida track needs the game to run its arm64 native code, and the Android Emulator on an x86 PC can't provide that (see [why](#why-x86_64-emulators-can-t-be-hooked)).
 
@@ -401,7 +408,8 @@ Without the Frida track you lose three things:
   (`--aes-key`, `--aes-iv`).
 
 **1. A rooted arm64 phone over USB (recommended).** Everything works. Your PC only drives the phone, so
-coconuts takes the same arm64 path that's been tested on arm64 emulators.
+coconuts takes the same arm64 path as on arm64 emulators. Tested from a Debian x86_64 PC with a
+rooted Pixel 7.
 - frida-server needs root, for example through Magisk. Start it with the `su -c` line in
   [Running frida-server](#running-frida-server).
 - Wireless debugging (`adb connect`) should also work, since Frida finds Android devices through
@@ -599,6 +607,8 @@ out/
 └── raw_scripts/
 ```
 
+- **Assets found by their signature** keep their own names (`main.js`, `settings.json`,
+  `logo.png`), decrypted in place in the same tree.
 - **Live dumps** from Frida land in the same folder, under the path the engine reported. That's how
   hot-updated scripts that exist nowhere in the APK show up.
 - **Paths that would escape the output folder** (for example `../`) are refused.
@@ -632,7 +642,7 @@ prefixed `static:` and `frida:`.
 |---|---|
 | `0` | The run completed. **This includes runs where no key worked.** Look for `[-] No working key found` and an `OUTPUT/raw_scripts/` folder. |
 | `1` | coconuts couldn't start or couldn't get its inputs. For example: the library path doesn't exist, `--aes-key` / `--aes-iv` aren't valid hex, adb or the device is unusable, or no APKs could be obtained. |
-| `130` | Interrupted with Ctrl-C outside the Frida wait. Ctrl-C during the Frida wait only ends the capture early, and decryption still runs. |
+| `130` | Interrupted with Ctrl-C outside the Frida wait. Ctrl-C during the Frida wait only ends the capture early, and decryption still runs. With `--dynamic-only`, Ctrl-C during the capture is the normal way to end it, and the exit code is `0`. |
 
 ## Troubleshooting
 
@@ -678,7 +688,22 @@ Double-check the IV and `--aes-roll`. Use exactly the values from Frida's `AES k
 
 **Hot-updated scripts are missing**
 They only exist at runtime. Increase `--live-seconds` and play through the part of the game that
-downloads them.
+downloads them, or use `--dynamic-only`, which keeps capturing until you press Ctrl-C.
+
+**`LIB is required for the static+Frida race`**
+The race needs the engine library before it starts. Pass it, or pass the APK with `--apk` and
+coconuts reads the library from it. `--dynamic-only` pulls the APKs from the device for it instead.
+
+**`No scripts found in the APK(s), by name or by signature`**
+Nothing in the APK looks encrypted, so the live dumps are all there is. The Frida session stays
+open until the game exits or you press Ctrl-C. Play through the parts of the game whose scripts you
+want. A live capture only gets the scripts the game actually evaluates, so a level bundle it never
+opens won't show up.
+
+**`Nothing was dumped live`**
+No `evalString` / `luaL_loadbuffer` hook fired. Run with `-v` to see which hooks the agent
+installed. If the log stops at `Spawning`, check that frida-server is running as root and matches
+`frida --version`.
 
 ## Limitations
 
@@ -690,11 +715,13 @@ downloads them.
   Unusual or heavily obfuscated builds may need the Frida track or `--key`.
 - **The dynamic track needs root and frida-server.** Games with anti-root or anti-Frida checks may
   exit before the key is captured.
-- **XXTEA and XOR modes only process scripts** (`.jsc`, `.luac`, `.lua`). Other assets are only
-  handled in AES mode.
+- **XXTEA and XOR modes only process scripts and signed assets.** That means `.jsc`, `.luac` and
+  `.lua` files, plus anything starting with the script signature. An asset encrypted without the
+  signature is only handled in AES mode.
 - **SpiderMonkey bytecode isn't decompiled.** Lua bytecode can be, with `--decompile` and an
   external decompiler; coconuts never decompiles anything itself.
-- **Lua support hasn't been run against a shipped game yet.** See [Lua games](#lua-games).
+- **Live dumps only cover what the game runs.** With `--dynamic-only`, scripts for levels or
+  screens you never open aren't captured.
 - **With `--pretty`, every `.js` file is reformatted in place**, live dumps included. The minified
   originals aren't kept. `--decompile` is the opposite: it only ever adds `.dec.lua` files.
 
@@ -789,9 +816,8 @@ Two conventions to keep when contributing:
 - `frida`, `r2pipe` and `Crypto` are imported lazily, so unrelated paths work without them.
 - Problems surface as one-line errors, never as tracebacks.
 
-Developed and tested against arm64 targets on Apple-silicon Macs with arm64 emulators. Linux x86_64
-hosts should work with the setups in [Linux and x86 PCs](#linux-and-x86-pcs), but haven't been tested
-yet.
+Developed and tested against arm64 targets on Apple-silicon Macs with arm64 emulators, and from a
+Debian x86_64 PC with a rooted Pixel 7 over USB (setup 1 in [Linux and x86 PCs](#linux-and-x86-pcs)).
 
 ## Responsible use
 
