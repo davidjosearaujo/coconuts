@@ -125,3 +125,34 @@ def asset_dir(tmp_path: Path, assets: dict[str, bytes]) -> Path:
 def apk(tmp_path: Path, assets: dict[str, bytes]) -> Path:
     """A zip shaped like an APK, so the zip reading path is covered too."""
     return Path(write_asset_apk(tmp_path / "game.apk", assets, **{"classes.dex": b"dex\n035\x00"}))
+
+
+# --- scripts XORed and renamed ----------------------------------------------------------------
+# A Cocos Creator 3 game built with a custom XOR cipher in place of XXTEA, its encrypted scripts
+# and configs shipped under their ordinary names (main.js, settings.json, index.js) and its images
+# encrypted the same way. The key is a lowercase string, as such keys are: XORed over lowercase
+# text it gives control characters, which is what marks the files as encrypted.
+
+XOR_KEY = b"oasis.140722"
+
+CREATOR_MODULES = {
+    "application.js": b'System.register([], function (_export, _context) {\n  "use strict";\n'
+                      b'  var Application = function () {};\n  _export("Application", Application);\n'
+                      b'  return { setters: [], execute: function () {} };\n});\n',
+    "assets/main/index.js": b'System.register("chunks:///_virtual/main.ts", ["cc"], function (t) {\n'
+                            b'  return { execute: function () { cc.log("main bundle"); } };\n});\n',
+    "src/chunks/bundle.js": b'System.register([], function (_export, _context) { return { execute: '
+                            b'function () { var started = true; } }; });\n',
+}
+CREATOR_OTHERS = {
+    "main.js": b"// hot update bootstrap\n(function () {\n    var paths = jsb.fileUtils.getSearchPaths();\n"
+               b"    jsb.fileUtils.setSearchPaths(paths);\n})();\n",
+    "src/settings.json": b'{\n    "CocosEngine": "3.8.5",\n    "engine": {"debug": false, '
+                         b'"platform": "android"}\n}\n',
+    "assets/main/native/ab/abcdef.png": b"\x89PNG\r\n\x1a\n" + bytes(range(256)),
+}
+
+
+def xor_asset(plain: bytes, key: bytes = XOR_KEY, sign: bytes = SIGN) -> bytes:
+    from coconuts.ciphers import xor_decrypt   # repeating-key XOR is its own inverse
+    return sign + xor_decrypt(plain, key)

@@ -236,6 +236,9 @@ def resolve_frida_targets(
     return cocos_symbol, dump_off, key_off, key_is_std_string, lua_load_off
 
 
+LIVE_TICK = 0.2  # seconds between checks while live dumps are being collected
+
+
 def run_frida_race(
     device,
     package: str,
@@ -247,13 +250,21 @@ def run_frida_race(
     dynamic_won: threading.Event | None = None,
     aes_box: dict | None = None,
     sign_box: dict | None = None,
+    open_ended: threading.Event | None = None,
 ) -> bytes | None:
     """Runs Frida dynamic interception, aborting early if `abort_event` (static track) wins.
 
     Returns the captured XXTEA key (or None). A captured EncryptManager AES key/iv is stored in
     `aes_box` (keys 'key', 'iv', 'flags') and also counts as winning the race. The signature the
     engine passed with the key, when the hook saw one, is stored in `sign_box['sign']`.
+
+    Once `open_ended` is set (at the start, or by the static track part-way through) there is no
+    key to wait for: the live dumps are the output, so the session stays open until the app exits
+    or Ctrl-C, whatever `timeout` and `live_seconds` say.
     """
+    def is_open_ended() -> bool:
+        return open_ended is not None and open_ended.is_set()
+
     key_box: dict[str, bytes] = {}
     key_event = threading.Event()
     gone_event = threading.Event()
@@ -330,10 +341,12 @@ def run_frida_race(
 
     try:
         device.resume(pid)
-        flog.info("Waiting up to %.0fs for the key...", timeout)
+        if not is_open_ended():
+            flog.info("Waiting up to %.0fs for the key...", timeout)
         try:
             deadline = time.monotonic() + timeout
-            while not key_event.is_set() and not gone_event.is_set() and not abort_event.is_set():
+            while (not key_event.is_set() and not gone_event.is_set() and not abort_event.is_set()
+                   and not is_open_ended()):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
@@ -343,17 +356,33 @@ def run_frida_race(
                 flog.info("Static track found the key first; stopping Frida.")
                 return None
 
-            if not key_event.is_set():
+            if not key_event.is_set() and not is_open_ended():
                 if gone_event.is_set():
                     flog.warning("App exited or crashed before the key was captured.")
                 else:
                     flog.warning("No key captured within %.0fs.", timeout)
 
-            if live_seconds > 0 and not gone_event.is_set() and not abort_event.is_set():
-                flog.info("Collecting live dumps for %.0fs more (Ctrl-C to stop early)...", live_seconds)
-                gone_event.wait(live_seconds)
+            if not gone_event.is_set() and not abort_event.is_set():
+                live_until = time.monotonic() + live_seconds
+                if is_open_ended():
+                    flog.info("Dumping live scripts until the app exits (Ctrl-C to stop)...")
+                elif live_seconds > 0:
+                    flog.info("Collecting live dumps for %.0fs more (Ctrl-C to stop early)...", live_seconds)
+                announced = is_open_ended()
+                while not gone_event.is_set() and not abort_event.is_set():
+                    if is_open_ended():
+                        if not announced:  # the static track found nothing while we were waiting
+                            flog.info("Nothing to decrypt offline: dumping live scripts until the "
+                                      "app exits (Ctrl-C to stop)...")
+                            announced = True
+                    elif time.monotonic() >= live_until:
+                        break
+                    gone_event.wait(LIVE_TICK)
+                if is_open_ended() and gone_event.is_set():
+                    flog.info("The app exited; live capture done.")
         except KeyboardInterrupt:
-            flog.info("Interrupted: stopping live capture, continuing with offline extraction.")
+            flog.info("Interrupted: stopping live capture%s.",
+                      "" if is_open_ended() else ", continuing with offline extraction")
     finally:
         with contextlib.suppress(Exception):
             session.detach()

@@ -13,7 +13,6 @@ import io
 import logging
 import os
 import re
-import unicodedata
 import zipfile
 from collections.abc import Callable, Iterable, Iterator
 
@@ -26,6 +25,7 @@ from .ciphers import (
     cocos_xxtea_decrypt,
     describe_key,
     describe_lua_bytecode,
+    _is_text,
     detect_signature_prefix,
     unpack_payload,
     xor_decrypt,
@@ -37,6 +37,8 @@ from .statickeys import (
     recover_key_and_sign_static,
     recover_key_static,
     recover_xor_key_kp,
+    recover_xor_key_static,
+    xor_sign_ladder,
 )
 
 
@@ -96,19 +98,6 @@ def lua_live_name(chunk_name: str, body: bytes) -> str:
     if not name.lower().endswith((".lua", ".luac")):
         name += ".lua"
     return output_name(name, "luabytecode" if body.startswith(LUA_MAGICS) else "raw")
-
-
-def _is_text(text: str) -> bool:
-    """True when every character is something written text contains.
-
-    str.isprintable() is False for every space but ASCII's, and for the format characters that
-    come with translated text. A real game's localisation tables are Lua source full of no-break
-    spaces (U+00A0), zero-width spaces, ideographic spaces and the odd BOM; counting those as
-    encrypted sends the whole run looking for a key, and the files that do carry the signature
-    then have nothing in common with them to detect it from. Control characters stay
-    disqualifying, which is what encrypted bytes decode to when they decode at all.
-    """
-    return all(c.isprintable() or c.isspace() or unicodedata.category(c) == "Cf" for c in text)
 
 
 def is_plain_script(rel: str, blob: bytes) -> bool:
@@ -422,6 +411,29 @@ def collect_scripts(apk_paths: list[str], logger: logging.Logger = log,
     return entries
 
 
+def with_signed_assets(apk_paths: list[str], entries: dict[str, bytes],
+                       forced_sign: bytes | None = None,
+                       logger: logging.Logger = log) -> dict[str, bytes]:
+    """`entries` plus the encrypted scripts that collection by name can't see.
+
+    A game can ship its scripts under any name -- main.js, index.js, settings.json, all
+    encrypted -- and then the only thing they have in common is the signature. This is the same
+    scan extract_offline makes, done up front for a key search that needs the samples before
+    extraction starts: with --sign when given, else worked out from the assets when fewer than
+    two encrypted scripts were found by name to work it out from.
+    """
+    if forced_sign is None and len(split_plain_scripts(entries)[0]) >= 2:
+        return entries
+    with contextlib.ExitStack() as stack:
+        index = _asset_index(stack, apk_paths)
+        known = set(entries)
+        sign = forced_sign or detect_signature_in_assets(index, known)
+        extra = collect_signed_assets(index, sign, known) if sign else {}
+    if extra:
+        logger.info("%d asset(s) under other names start with the signature %r.", len(extra), sign)
+    return {**entries, **extra}
+
+
 def choose_signature(forced: bytes | None, entries: dict[str, bytes],
                      exact: bytes | None = None) -> bytes:
     """The signature to strip: what the user passed, else what was read out of the engine
@@ -431,6 +443,39 @@ def choose_signature(forced: bytes | None, entries: dict[str, bytes],
     if exact is not None:
         return exact
     return detect_signature_prefix(list(entries.values()))
+
+
+def find_xor_key(entries: dict[str, bytes], sign: bytes, guessed: bool,
+                 lib_path: str | None = None,
+                 abort_event=None) -> tuple[bytes, bytes] | None:
+    """A repeating XOR key for the encrypted scripts and the signature it goes with: known
+    plaintext first, then the library's strings when there is a library.
+
+    `guessed` says `sign` is only the prefix the files share (not --sign, not read from the
+    engine), so shorter signatures are tried too: see xor_sign_ladder. They are counted down from
+    the prefix the files share before XXTEA's word-alignment trim, which a handful of XOR files
+    can satisfy by chance.
+
+    When the library search doesn't climb the ladder (the ciphertext isn't XOR over text) it
+    keeps `sign` as given: the candidate list is cached by the signature it was ranked with, and
+    the XXTEA search that follows asks for it with `sign`.
+    """
+    kp_signs = lib_signs = [sign]
+    if guessed:
+        shared = detect_signature_prefix(list(entries.values()), word_aligned=False)
+        widest = shared if len(shared) > len(sign) and shared.startswith(sign) else sign
+        kp_signs = xor_sign_ladder(widest, entries, for_known_plaintext=True)
+        ladder = xor_sign_ladder(widest, entries, for_known_plaintext=False)
+        if len(ladder) > 1:
+            lib_signs = ladder
+    for cand_sign in kp_signs:
+        xor_key = recover_xor_key_kp(entries, sign=cand_sign)
+        if xor_key:
+            log.log(SUCCESS, "XOR key recovered via known plaintext: %s", describe_key(xor_key))
+            return xor_key, cand_sign
+    if lib_path:
+        return recover_xor_key_static(lib_path, entries, signs=lib_signs, abort_event=abort_event)
+    return None
 
 
 def verify_captured_key(key: bytes, encrypted: dict[str, bytes], forced: bytes | None,
@@ -655,9 +700,15 @@ def extract_offline(
     preloaded_entries: dict[str, bytes] | None = None,
     aes: tuple[bytes, bytes, int] | None = None,
     exact_sign: bytes | None = None,
+    xor_key: bytes | None = None,
 ) -> int:
     """`exact_sign` is a signature read from the engine (e.g. the one the Frida hook saw with the key).
-    It is used in preference to guessing one, but --sign still wins over it."""
+    It is used in preference to guessing one, but --sign still wins over it.
+
+    `xor_key` is a repeating XOR key already found (by the race's static track), used instead of
+    `key` and of any key search."""
+    # Whether the signature is known rather than guessed from the prefix the files share
+    sign_known = forced_sign is not None or exact_sign is not None
     with contextlib.ExitStack() as stack:
         if aes is not None:
             return _extract_offline_aes(stack, apk_paths, aes, out_dir)
@@ -713,11 +764,9 @@ def extract_offline(
             report.log()
             return copied
 
-        xor_key: bytes | None = None
-
         # The engine passes its key and signature together to setXXTEAKeyAndSign, so when both can
         # be read from the library there is no need to guess the signature from a common prefix.
-        if key is None and lib_path:
+        if key is None and xor_key is None and lib_path:
             exact = recover_key_and_sign_static(lib_path, entries)
             if exact is not None:
                 key, exact_sign = exact
@@ -728,10 +777,15 @@ def extract_offline(
         if sign and not scanned:
             add_signed_assets(sign)
 
-        if key is None:
-            xor_key = recover_xor_key_kp(entries, sign=sign)
-            if xor_key:
-                log.log(SUCCESS, "XOR key recovered via known plaintext: %s", describe_key(xor_key))
+        if key is None and xor_key is None:
+            found = find_xor_key(entries, sign, guessed=not sign_known, lib_path=lib_path)
+            if found is not None:
+                xor_key, xor_sign = found
+                if xor_sign != sign:
+                    log.info("The XOR key lines up with the signature %r (the shared prefix "
+                             "suggested %r).", xor_sign, sign)
+                    sign = xor_sign
+                    add_signed_assets(sign)  # the longer guess missed files the real one matches
             elif lib_path:
                 key = recover_key_static(lib_path, entries, sign=sign)
 

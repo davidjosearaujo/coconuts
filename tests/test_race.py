@@ -18,7 +18,17 @@ import pytest
 
 from coconuts.ciphers import normalize_key
 
-from .conftest import KEY_TEXT, LUAJIT_CHUNK, PUC_CHUNK, SIGN, asset_source, encrypt_asset
+from .conftest import (
+    CREATOR_OTHERS,
+    KEY_TEXT,
+    LUAJIT_CHUNK,
+    PUC_CHUNK,
+    SIGN,
+    XOR_KEY,
+    asset_source,
+    encrypt_asset,
+    xor_asset,
+)
 
 KEY = normalize_key(KEY_TEXT)
 WRONG_KEY = normalize_key(b"notthekey")
@@ -39,6 +49,7 @@ class Race:
         self.static_aborted: bool | None = None     # did the static track see the abort signal?
         self.frida_aborted: bool | None = None
         self.extract: dict | None = None            # the arguments the offline pass was given
+        self.open_ended: threading.Event | None = None  # what run_frida_race was handed
 
     # -- the two tracks ------------------------------------------------------------------
     def frida(self, key: bytes | None, *, wait_for_static: bool = False,
@@ -51,8 +62,9 @@ class Race:
         win sooner and main()'s worker skips the search outright instead.
         """
         def run(_device, _package, _script, _writer, _timeout, _live, static_won,
-                dynamic_won=None, aes_box=None, sign_box=None):
+                dynamic_won=None, aes_box=None, sign_box=None, open_ended=None):
             self.frida_called.set()
+            self.open_ended = open_ended
             if after_static_entered:
                 self.static_called.wait(WAIT)
             if wait_for_static:
@@ -93,14 +105,19 @@ def race(monkeypatch: pytest.MonkeyPatch) -> Race:
         # than collecting the APK's scripts. So this returns only once the static track has
         # settled -- won outright, or entered its search -- which is what puts the two tracks in
         # a defined order without a sleep or a clock to tune.
+        # --dynamic-only races nothing; and a static track that ends before any key search (no
+        # scripts at all) says so through high_prob_done, which its worker always sets on the way out.
         deadline = time.monotonic() + WAIT
-        while time.monotonic() < deadline:
-            if (abort_event is not None and abort_event.is_set()) or r.static_called.is_set():
+        while abort_event is not None and time.monotonic() < deadline:
+            if (abort_event.is_set() or r.static_called.is_set()
+                    or (high_prob_done is not None and high_prob_done.is_set())):
                 break
             time.sleep(0.002)
         return BRIDGE, None, None, False, None
 
     monkeypatch.setattr("coconuts.__main__.resolve_frida_targets", resolve)
+    # The fake library holds no strings worth trying; a test about the XOR search sets its own.
+    monkeypatch.setattr("coconuts.extract.recover_xor_key_static", lambda *a, **kw: None)
     monkeypatch.setattr("coconuts.__main__.build_frida_script",
                         lambda *a, **kw: "// no agent in this test")
     return r
@@ -128,8 +145,8 @@ def run_main(tmp_path: Path, apk: str, *extra: str) -> tuple[int, Path]:
 def record_extract(monkeypatch: pytest.MonkeyPatch, r: Race, written: int = 1) -> None:
     """Captures what main() hands to the offline pass instead of extracting for real."""
     def fake(apks, key, lib_path, out_dir, forced_sign=None, preloaded_entries=None,
-             aes=None, exact_sign=None):
-        r.extract = {"apks": apks, "key": key, "lib_path": lib_path, "aes": aes,
+             aes=None, exact_sign=None, xor_key=None):
+        r.extract = {"xor_key": xor_key, "apks": apks, "key": key, "lib_path": lib_path, "aes": aes,
                      "exact_sign": exact_sign, "forced_sign": forced_sign,
                      "entries": preloaded_entries}
         return written
@@ -298,3 +315,99 @@ class TestShortCircuits:
         assert code == 0
         assert not race.frida_called.is_set()
         assert (out / "src/main.luac").read_bytes() == LUAJIT_CHUNK
+
+
+class TestNothingToDecrypt:
+    def test_frida_keeps_dumping_and_the_offline_pass_is_skipped(
+            self, tmp_path: Path, race: Race, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An APK with no scripts in it, by name or by signature: the live dumps are the output,
+        so Frida is told to stay until the app exits instead of timing out."""
+        seen: dict[str, bool] = {}
+
+        def frida(*_a, open_ended=None, **_kw):
+            seen["open_ended"] = open_ended is not None and open_ended.wait(WAIT)
+            return None
+
+        monkeypatch.setattr("coconuts.__main__.run_frida_race", frida)
+        monkeypatch.setattr("coconuts.__main__.recover_key_static", race.static(None))
+        record_extract(monkeypatch, race)
+        apk = asset_source(tmp_path, "apk", {"res/logo.png": b"\x89PNG\r\n\x1a\n" + b"\0" * 64,
+                                             "version.manifest": b'{"version":"1"}'})
+        code, _out = run_main(tmp_path, apk)
+        assert code == 0
+        assert seen["open_ended"] is True
+        assert race.extract is None
+        assert not race.static_called.is_set()
+
+    def test_a_game_with_scripts_keeps_the_timed_session(
+            self, tmp_path: Path, race: Race, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("coconuts.__main__.run_frida_race", race.frida(KEY))
+        monkeypatch.setattr("coconuts.__main__.recover_key_static",
+                            race.static(None, wait_for_frida=True))
+        run_main(tmp_path, apk_with_encrypted_scripts(tmp_path))
+        assert race.open_ended is not None and not race.open_ended.is_set()
+
+
+class TestXorFromTheLibrary:
+    def test_the_static_xor_key_decrypts_offline_and_frida_never_runs(
+            self, tmp_path: Path, race: Race, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Scripts under ordinary names, XORed with a key the static track reads out of the
+        library: found by their signature, decrypted with that key and the signature it was
+        verified with."""
+        calls: list[list[bytes]] = []
+
+        def xor_static(_lib, _entries, signs=(), abort_event=None):
+            calls.append(list(signs))
+            return XOR_KEY, SIGN
+
+        monkeypatch.setattr("coconuts.extract.recover_xor_key_static", xor_static)
+        monkeypatch.setattr("coconuts.__main__.run_frida_race", race.frida(None))
+        monkeypatch.setattr("coconuts.__main__.recover_key_static", race.static(None))
+        plain = {rel: CREATOR_OTHERS[rel] for rel in ("main.js", "src/settings.json")}
+        apk = asset_source(tmp_path, "apk", {rel: xor_asset(blob) for rel, blob in plain.items()})
+        code, out = run_main(tmp_path, apk)
+        assert code == 0
+        assert calls and calls[0][0] == SIGN
+        assert not race.static_called.is_set(), "the XXTEA search ran after the XOR key was found"
+        assert not race.frida_called.is_set()
+        for rel, blob in plain.items():
+            assert (out / rel).read_bytes() == blob
+
+
+class TestDynamicOnly:
+    def test_only_frida_runs_and_it_is_open_ended(
+            self, tmp_path: Path, race: Race, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("coconuts.__main__.run_frida_race", race.frida(None))
+        monkeypatch.setattr("coconuts.__main__.recover_key_static", race.static(KEY))
+        record_extract(monkeypatch, race)
+        code, _out = run_main(tmp_path, apk_with_encrypted_scripts(tmp_path), "--dynamic-only")
+        assert code == 0
+        assert race.frida_called.is_set()
+        assert race.open_ended is not None and race.open_ended.is_set()
+        assert not race.static_called.is_set()
+        assert race.extract is None
+
+    def test_the_library_is_read_from_the_apk(
+            self, tmp_path: Path, race: Race, monkeypatch: pytest.MonkeyPatch) -> None:
+        libs: list[str] = []
+        monkeypatch.setattr("coconuts.__main__.run_frida_race", race.frida(None))
+        monkeypatch.setattr("coconuts.__main__.extract_engine_lib",
+                            lambda apks, name, tmp: libs.append(name or "") or str(tmp_path / "lib.so"))
+        from coconuts.__main__ import main
+        code = main(["--apk", apk_with_encrypted_scripts(tmp_path), "--package", "com.example.game",
+                     "--dynamic-only", "-o", str(tmp_path / "out")])
+        assert code == 0
+        assert libs and race.frida_called.is_set()
+
+    def test_a_failed_spawn_is_an_error(self, tmp_path: Path, race: Race,
+                                        monkeypatch: pytest.MonkeyPatch) -> None:
+        def broken(*_a, **_kw):
+            raise RuntimeError("need Gadget to attach on jailed Android")
+        monkeypatch.setattr("coconuts.__main__.run_frida_race", broken)
+        code, _out = run_main(tmp_path, apk_with_encrypted_scripts(tmp_path), "--dynamic-only")
+        assert code == 1
+
+    def test_it_excludes_static_only(self, tmp_path: Path) -> None:
+        from coconuts.__main__ import parse_args
+        with pytest.raises(SystemExit):
+            parse_args(["com.example.game", "--static-only", "--dynamic-only"])

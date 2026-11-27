@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--dynamic-only` skips the static track and offline decryption, spawns the game
+  under Frida and keeps dumping the scripts it evaluates until it exits or Ctrl-C,
+  with no `--timeout`. For games whose scripts can't be decrypted from the APK.
+  It still needs the engine library for the hooks: `LIB`, or from `--apk`, or
+  else every split is pulled from the device to find it.
+- When the APK holds nothing to decrypt, by name or by signature, a normal run
+  switches its Frida session to the same open-ended mode (`run_frida_race`'s new
+  `open_ended` event, which the static track can set part-way) and skips the
+  offline pass. It used to close after `--timeout` plus `--live-seconds`, when
+  the live dumps were all there was to collect.
+- The XOR key search also tries the engine library's candidate strings as
+  repeating XOR keys, unpadded, before trying them as XXTEA keys
+  (`recover_xor_key_static`). The known-plaintext attack only reaches keys up to
+  half the length of a header it knows, and has none for Cocos Creator 3's
+  `System.register` modules. A candidate has to decrypt the samples to control-free
+  text or a known format (PNG, JPEG, …), because "decodes as UTF-8" holds for any
+  ASCII key XORed over ASCII text. The candidate list is now built once per
+  library and shared by both searches.
+- `with_signed_assets` finds encrypted scripts under names collection doesn't look
+  at, by their signature, before the race's key search. `extract_offline` already
+  did this scan, but the race and `--static-only` gave up earlier with "No .jsc /
+  .luac / .lua files found".
+
+### Fixed
+
+- `detect_signature_prefix` trimmed every guessed signature until the files'
+  remaining lengths were whole 32-bit words. Only XXTEA guarantees that. XOR files
+  have any length, so the rule erased the real signature and nothing decrypted.
+  It now applies only when every file has the same length mod 4 (`word_aligned=False`
+  turns it off entirely, for the XOR search).
+- Under XOR, files whose plaintext starts the same way also share their first
+  ciphertext bytes, so a guessed signature can run past the real one. The XOR
+  searches now try shorter versions of it (`xor_sign_ladder`), starting from its
+  printable part. Trying the longest first picked a guess that overshot by
+  exactly one key length, which lines the key up again and "decrypts" to the
+  text minus its first bytes.
+
+### Verified against real games
+
+A Cocos Creator 3.8.5 game whose scripts, configs and images are XORed with a
+13-byte key and shipped as `.js` / `.json` / `.png` with a 6-byte signature,
+nothing named `.jsc`. Before, the run found no scripts at all, and only live
+dumps got anything out. Now `--static-only --apk` and the default race both
+find all 41 encrypted assets by signature, read the key out of `libcocos.so`
+(candidate #5482 of 40165, under 0.1 s of trial decryption) and decrypt all of
+them: every `.json` parses, every `.js` passes `node --check`, every image opens.
+In the race, the static track won before Frida launched the game.
+
+On a Pixel 7, `--dynamic-only` launched the same game and dumped the 11 scripts
+it evaluates at startup within a second, then kept the session open until
+interrupted. All 11 are byte-identical to the static decryption. The level
+bundles it never opened (`canyon1`, `canyon3`) and the non-script assets only
+come out of the static pass. The race against the device produced the same
+41 files as `--static-only`.
+
 ## [3.1.0] - 2026-11-20
 
 ### Added

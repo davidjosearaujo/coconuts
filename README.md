@@ -18,6 +18,8 @@ AES-protected builds it decrypts every asset, not just the scripts.
   by hot updates, which never appear in the APK.
 - **Three encryption schemes.** Cocos XXTEA (with or without a signature prefix), repeating-key XOR,
   and x-studio / axmol `EncryptManager` AES-256-CBC.
+- **Scripts under any name.** Encrypted scripts renamed to `.js`, `.json` or anything else are found
+  by the signature they all start with, not by their extension.
 - **Fails soft.** Discovered keys are checked against real files before they're used. When nothing
   works you still get the raw script files, and a missing device, Frida or radare2 only disables the
   part that needs it.
@@ -98,6 +100,19 @@ is detached and the game is closed. If the static track wins early, Frida never 
 A key captured by Frida is checked against the `.jsc` files once the race ends. If it doesn't decrypt
 them (the hook caught some other call), coconuts discards it and runs the static search to completion.
 
+If the APK holds nothing to decrypt, whether by name or by signature, the live dumps are the only
+output. The Frida session then stays open until the game exits or you press Ctrl-C, instead of
+closing after `--timeout` and `--live-seconds`. `--dynamic-only` does that from the start.
+
+### Finding the scripts
+
+Scripts are collected by extension first: `.jsc`, `.luac`, `.lua`, and zips of them. Some builds
+ship them under ordinary names instead (`main.js`, `index.js`, `settings.json`), encrypted all the
+same. When fewer than two encrypted scripts turn up by name, coconuts works out the signature from
+the assets themselves. It skips every asset whose first bytes match a known format (images, audio,
+archives, text), takes the prefix most of the remaining assets share, and collects every asset that
+starts with it.
+
 ### Static track
 
 First comes an instant **XOR check**: a known-plaintext attack against the files most likely to have
@@ -109,7 +124,7 @@ millisecond. How long a key it can see depends on how much plaintext it knows: u
 the Cocos2d-js prelude, 5 to 16 for PUC Lua headers, and a single byte for LuaJIT, whose header is
 only five bytes.
 
-If that fails, coconuts gathers **XXTEA key candidates** from the engine library, in order of
+If that fails, coconuts gathers **key candidates** from the engine library, in order of
 likelihood:
 
 | Tier | Where candidates come from |
@@ -119,10 +134,22 @@ likelihood:
 | 2 | 14 to 16 character tokens anywhere in the binary that match common generated-key shapes, such as UUID fragments like `1a2b3c4d-5e6f-7a` or 16 alphanumerics. |
 | 3 | Every other printable 4 to 32 character token without spaces, slashes or format characters. |
 
-Each candidate is zero-padded or truncated to 16 bytes, exactly as the engine does. It is then used to
-decrypt the three smallest `.jsc` files. It's accepted only if all three come out with a valid XXTEA
-length word **and** decode to something script-like: UTF-8 text, a gzip stream, a zip archive or
+Each candidate is first tried as a **repeating XOR key**, exactly as it appears in the library, on the
+three smallest encrypted files. This catches custom XOR builds whose key is too long for the
+known-plaintext attack, or whose scripts start some other way (Cocos Creator 3's
+`System.register`). The check is strict, because an ASCII key XORed over ASCII text always gives
+valid UTF-8. All three files have to come out as text with no control characters, or as a known
+format such as PNG or JPEG (such games often encrypt their images too).
+
+Then the same candidates are tried as **XXTEA keys**, zero-padded or truncated to 16 bytes exactly as
+the engine does. A candidate is accepted only if all three files come out with a valid XXTEA length
+word **and** decode to something script-like: UTF-8 text, a gzip stream, a zip archive or
 SpiderMonkey bytecode.
+
+Under XOR, a guessed signature can run past the real one. Files whose plaintext starts the same way
+(every Lua chunk's header, every `System.register` module) also share their first ciphertext bytes.
+So the XOR searches also try shorter versions of the guess, starting from its printable part, and
+keep the one the key decrypts with.
 
 ### Dynamic track
 
@@ -153,7 +180,9 @@ SpiderMonkey bytecode.
    - `EncryptManager::setEncryptEnabled`: captures the AES key, IV and flags, which carry the
      signature roll count.
 3. **Wait, then collect.** coconuts waits up to `--timeout` seconds for a key, then keeps the session
-   open another `--live-seconds` seconds to collect live dumps.
+   open another `--live-seconds` seconds to collect live dumps. When there's nothing to decrypt
+   offline (`--dynamic-only`, or an APK with no scripts in it), there's no key to wait for, and the
+   session stays open until the game exits or you press Ctrl-C.
 
 ### Offline decryption
 
@@ -265,7 +294,7 @@ nothing else teaches it.
 |---|---|---|
 | **Cocos XXTEA** (`.jsc`), optionally with a signature prefix | Cocos2d-x JS and Cocos Creator native builds with "encrypt JS" enabled | Static tiers, Frida hooks, or `--key` |
 | **Cocos XXTEA** (`.luac` / `.lua`), optionally with a signature prefix (often `XXTEA`) | Cocos2d-x Lua builds (`LuaStack::setXXTEAKeyAndSign`) | Static tiers, Frida hooks, or `--key` |
-| **Repeating-key XOR** (`.jsc`, `.luac`) | Some modified Cocos2d-js engines | Known-plaintext attack (automatic) |
+| **Repeating-key XOR** (`.jsc`, `.luac`, or any name with a signature) | Some modified Cocos2d-js and Cocos Creator engines | Known-plaintext attack, then the library's strings (automatic) |
 | **EncryptManager AES-256-CBC** (all assets) | x-studio / axmol `EncryptManager::setEncryptEnabled` | Frida hook, or `--aes-key` / `--aes-iv` |
 
 Payloads can additionally be gzip-compressed, or be a zip of scripts. Both are handled after
@@ -488,6 +517,10 @@ coconuts ./libcocos.so com.example.game ./out --static-only --apk base.apk --apk
 # Reformat the dumped scripts so minified one-liners are readable
 coconuts --static-only --apk ./base.apk ./out --pretty
 
+# Scripts that can't be decrypted from the APK: just dump what the game loads, until it exits or Ctrl-C
+coconuts com.example.game ./out --dynamic-only
+coconuts --apk ./base.apk ./out --dynamic-only     # library and package from the APK
+
 # Frida runs but never catches a key (or catches a wrong one): force the full radare2 analysis
 coconuts ./libcocos.so com.example.game ./out --deep-analysis --timeout 60
 
@@ -506,6 +539,7 @@ coconuts ./libcocos.so com.example.game ./out --apk ./base.apk \
 | *(none)* | the device (adb) | ✓ | ✓ |
 | `--apk …` | local files | ✓ | ✓ (still spawns the game on the connected device) |
 | `--static-only` | the device, or `--apk` | ✓ | — |
+| `--dynamic-only` | — (pulled only for the library, if `LIB` and `--apk` are missing) | — | ✓ (live dumps until the game exits or Ctrl-C) |
 | `--key` | the device, or `--apk` | — (your key is used directly) | — |
 | `--aes-key` | the device, or `--apk` | — (AES mode with your key) | — |
 
@@ -520,6 +554,7 @@ coconuts ./libcocos.so com.example.game ./out --apk ./base.apk \
 | `--timeout SEC` | `10` | How long Frida waits for a key after spawning the game. |
 | `--live-seconds SEC` | `5` | How long to keep the Frida session open after the key, collecting scripts as the game evaluates them. Ctrl-C ends it early and moves on to decryption. |
 | `--static-only` | off | Skip Frida entirely. |
+| `--dynamic-only` | off | Skip the static track and offline decryption. Spawn the game under Frida and keep dumping the scripts it evaluates until it exits or you press Ctrl-C. There's no `--timeout`. A key the hooks catch is still reported. Needs the engine library for the hooks: `LIB`, or from `--apk`, or else coconuts pulls every split from the device to find it. `--key`, `--sign` and `--aes-key` are ignored. |
 | `--deep-analysis` | off | Always run the full radare2 analysis (`aap; aaef`) to find the Frida key hook, even when the symbol table or the `.data.rel.ro` slot already gave one, and prefer what it finds. Slow (can take minutes). JS engines only: a Lua engine lacks the message the search starts from. Only affects the Frida track, so it's ignored with `--static-only`, `--key` or `--aes-key`. |
 | `--key KEY` | — | A known XXTEA key, as text. It's zero-padded or truncated to 16 bytes, as Cocos does. Skips key discovery. |
 | `--sign SIGN` | auto-detect | The signature prefix to strip from every encrypted script. `--sign ''` disables stripping. |

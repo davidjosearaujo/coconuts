@@ -10,8 +10,13 @@ import os
 import re
 import threading
 import time
+from collections.abc import Sequence
 
 from .ciphers import (
+    LUA_MAGICS,
+    SPIDERMONKEY_MAGICS,
+    ZIP_MAGIC,
+    _is_text,
     cocos_xxtea_decrypt,
     describe_key,
     looks_like_script,
@@ -315,6 +320,139 @@ def recover_key_and_sign_static(
     return None
 
 
+# The library's candidate strings, by (path, size, mtime, signature): the XOR and the XXTEA
+# searches both walk the same list, and building it can mean a radare2 pass.
+_CANDIDATES: dict[tuple, tuple[list[str], dict[str, int]]] = {}
+
+
+def _candidate_keys(
+    lib_path: str,
+    sign: bytes,
+    abort_event: threading.Event | None = None,
+    tier_stats: dict[str, int] | None = None,
+) -> list[str]:
+    """find_possible_keys(), built once per library and signature. An aborted search is not kept."""
+    st = os.stat(lib_path)
+    cache_key = (os.path.realpath(lib_path), st.st_size, st.st_mtime_ns, sign)
+    if cache_key not in _CANDIDATES:
+        stats: dict[str, int] = {}
+        found = find_possible_keys(lib_path, sig_prefix=sign, abort_event=abort_event, tier_stats=stats)
+        if abort_event and abort_event.is_set():
+            return []
+        _CANDIDATES[cache_key] = (found, stats)
+    found, stats = _CANDIDATES[cache_key]
+    if tier_stats is not None:
+        tier_stats.update(stats)
+    return found
+
+
+# What an asset decrypted with the right XOR key can start with, other than text. A game that
+# encrypts its scripts this way often encrypts its images and configs the same way.
+_PLAIN_ASSET_MAGICS = (
+    b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF8", b"RIFF", b"OggS", b"ID3", b"\x1f\x8b", ZIP_MAGIC,
+) + LUA_MAGICS
+_XOR_HEAD = 64  # bytes decrypted per sample before the whole sample is
+
+
+def _xor_plain_ok(plain: bytes, partial: bool = False) -> bool:
+    """True when `plain` is what an XOR key that is right would produce: text, or a known format.
+
+    Stricter than looks_like_script on purpose. An ASCII key XORed over ciphertext of ASCII text
+    always gives ASCII, so "decodes as UTF-8" holds for every wrong key; control characters are
+    what give a wrong one away. `partial` is for a head cut off mid-character.
+    """
+    if not plain:
+        return False
+    if plain.startswith(_PLAIN_ASSET_MAGICS) or plain[:4] in SPIDERMONKEY_MAGICS:
+        return True
+    try:
+        text = plain.decode("utf-8", errors="ignore" if partial else "strict")
+    except UnicodeDecodeError:
+        return False
+    return bool(text) and _is_text(text)
+
+
+def recover_xor_key_static(
+    lib_path: str,
+    entries: dict[str, bytes],
+    signs: Sequence[bytes] = (b"",),
+    abort_event: threading.Event | None = None,
+) -> tuple[bytes, bytes] | None:
+    """Tries the library's candidate strings as repeating XOR keys, as they are (not padded to 16).
+
+    The known-plaintext attack only reaches keys up to half the length of a header it knows; a
+    longer key, or a game whose scripts start some other way (Cocos Creator 3's
+    System.register), needs the key itself, and a custom XOR build keeps it in the library like
+    any XXTEA key. Each candidate costs an XOR of one 64-byte head per signature, so this runs
+    before the XXTEA search.
+
+    `signs` are the signatures to try stripping, most likely first (see xor_sign_ladder); the
+    first is also the anchor the candidates are ranked by. Returns (key, signature).
+    """
+    if not entries or not lib_path or not signs or (abort_event and abort_event.is_set()):
+        return None
+    samples = _key_samples(entries)
+    heads = [(sign, [strip_signature(s, sign)[:_XOR_HEAD] for s in samples]) for sign in signs]
+    candidates = _candidate_keys(lib_path, signs[0], abort_event)
+    t0 = time.monotonic()
+    for idx, cand in enumerate(candidates, 1):
+        if idx % 4096 == 0 and abort_event and abort_event.is_set():
+            return None
+        key = cand.encode("latin-1", errors="ignore")
+        if not key:
+            continue
+        for sign, sign_heads in heads:
+            if not all(_xor_plain_ok(xor_decrypt(h, key), partial=True) for h in sign_heads):
+                continue
+            if all(_xor_plain_ok(xor_decrypt(s, key, sign=sign)) for s in samples):
+                slog.log(SUCCESS, "XOR key found in the engine library (candidate #%d, %.1f ms): %s",
+                         idx, (time.monotonic() - t0) * 1000, describe_key(key))
+                return key, sign
+    slog.debug("None of %d candidate strings is an XOR key for the scripts.", len(candidates))
+    return None
+
+
+def _xor_over_text(samples: list[bytes], sign: bytes) -> bool:
+    """True when a sample reads like text XORed with an ASCII key: nearly every byte below 0x80.
+
+    XXTEA output is uniform, so half its bytes are 0x80 or above; ASCII XOR ASCII never is.
+    """
+    for s in samples:
+        payload = strip_signature(s, sign)
+        if len(payload) >= 32 and sum(b < 0x80 for b in payload) >= 0.95 * len(payload):
+            return True
+    return False
+
+
+def xor_sign_ladder(sign: bytes, entries: dict[str, bytes], for_known_plaintext: bool) -> list[bytes]:
+    """The signatures an XOR search should try for a guessed `sign`: it, then each shorter prefix.
+
+    A guessed signature is the prefix the encrypted files share, and under XOR files whose
+    plaintext starts the same way (every Lua chunk's header, every System.register module) share
+    their first ciphertext bytes too, so the guess can run past the real signature into
+    ciphertext. Mostly only the right length lines the key up with the payload, so the first one
+    that decrypts is the signature.
+
+    Not always: a guess that overshoots by a whole key length lines up too, and decrypts to the
+    text minus its first bytes. So the order matters. A signature is a printable string the engine
+    compares against, while XOR of text with a key of letters is mostly control bytes, so the
+    guess is cut back to its printable prefix first and tried downwards from there, where an
+    overshoot is a byte or two; the longer, unprintable lengths only come after.
+
+    The known-plaintext attack is cheap enough to try them all; the library search, which tries
+    every string in the library, only does so when the ciphertext looks like XOR at all.
+    """
+    if not sign:
+        return [b""]
+    if not for_known_plaintext and not _xor_over_text(_key_samples(entries), sign):
+        return [sign]
+    printable = 0
+    while printable < len(sign) and 0x20 <= sign[printable] < 0x7f:
+        printable += 1
+    return ([sign[:n] for n in range(printable, -1, -1)]
+            + [sign[:n] for n in range(printable + 1, len(sign) + 1)])
+
+
 def recover_key_static(
     lib_path: str,
     entries: dict[str, bytes],
@@ -332,7 +470,7 @@ def recover_key_static(
     # No static .data.rel.ro probe here: that slot points at setXXTeaKey's code, and the key is only
     # its argument. The Frida track hooks that function to read the argument at runtime instead.
     tier_stats: dict[str, int] = {}
-    candidates = find_possible_keys(lib_path, sig_prefix=sign, abort_event=abort_event, tier_stats=tier_stats)
+    candidates = _candidate_keys(lib_path, sign, abort_event, tier_stats)
     if not candidates or (abort_event and abort_event.is_set()):
         if abort_event and abort_event.is_set():
             slog.info("Frida captured the key first; stopping the static search.")

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import collections
 import struct
+import unicodedata
 import zlib
 from typing import NamedTuple
 
@@ -178,7 +179,7 @@ def _xxtea_raw_decrypt(data: bytes, key16: bytes) -> bytes:
     return _xxtea_raw_decrypt_py(data, key16)
 
 
-def detect_signature_prefix(samples: list[bytes], max_len: int = 32) -> bytes:
+def detect_signature_prefix(samples: list[bytes], max_len: int = 32, word_aligned: bool = True) -> bytes:
     """Detects a shared signature prefix (e.g. b'kkk' from setXXTEAKeyAndSign) across samples.
 
     The prefix is taken from the samples that agree, not from all of them. A real game ships the
@@ -193,6 +194,10 @@ def detect_signature_prefix(samples: list[bytes], max_len: int = 32) -> bytes:
     The majority is strict, chosen with no counter-example to tune it against: a game that is half
     signed and half not would still come out with no signature. If one turns up, this is the rule
     to revisit.
+
+    `word_aligned=False` drops the XXTEA-only rules below (the prefix trimmed to leave whole
+    32-bit words, or read off the length remainder): for an XOR search, where a few files whose
+    lengths happen to agree mod 4 would otherwise lose the end of their signature.
     """
     usable = [s for s in samples
               if len(s) >= 8
@@ -221,11 +226,15 @@ def detect_signature_prefix(samples: list[bytes], max_len: int = 32) -> bytes:
             else:
                 break
         # XXTEA ciphertext is a whole number of 32-bit words, so a prefix leaving a remainder
-        # behind cannot all be signature.
-        while prefix and any((len(s) - len(prefix)) % 4 != 0 for s in signed):
-            prefix.pop()
+        # behind cannot all be signature. That only holds when every file is the same length
+        # mod 4, which XXTEA guarantees: files of mixed remainders were encrypted with a cipher
+        # that keeps the length (XOR), where no prefix length could satisfy the rule and
+        # applying it would erase the real signature.
+        if word_aligned and len({len(s) % 4 for s in signed}) == 1:
+            while prefix and any((len(s) - len(prefix)) % 4 != 0 for s in signed):
+                prefix.pop()
 
-    if not prefix:
+    if not prefix and word_aligned:
         rems = {len(s) % 4 for s in signed}
         if len(rems) == 1:
             rem = rems.pop()
@@ -233,6 +242,19 @@ def detect_signature_prefix(samples: list[bytes], max_len: int = 32) -> bytes:
                 return first[:rem]
 
     return bytes(prefix)
+
+
+def _is_text(text: str) -> bool:
+    """True when every character is something written text contains.
+
+    str.isprintable() is False for every space but ASCII's, and for the format characters that
+    come with translated text. A real game's localisation tables are Lua source full of no-break
+    spaces (U+00A0), zero-width spaces, ideographic spaces and the odd BOM; counting those as
+    encrypted sends the whole run looking for a key, and the files that do carry the signature
+    then have nothing in common with them to detect it from. Control characters stay
+    disqualifying, which is what encrypted bytes decode to when they decode at all.
+    """
+    return all(c.isprintable() or c.isspace() or unicodedata.category(c) == "Cf" for c in text)
 
 
 def strip_signature(data: bytes, sign: bytes) -> bytes:
